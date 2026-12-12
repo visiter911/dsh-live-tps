@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0
+
+Live tok/s is calibrated per model from provider usage instead of trusting the character
+heuristic alone.
+
+- Measured on 199 real steps of one session: the heuristic saw 0.511 of the tokens the
+  provider billed, because a large share of generated tokens (reasoning) never appears in
+  the visible text. The meter was therefore reading about half the true rate.
+- Added `TpsCalibration`: one row per `provider|model`, accumulating `sumRaw`/`sumActual`
+  with decay 0.9 (≈10-step memory) and reporting `clamp(sumActual / sumRaw, 0.25, 4)`.
+  A single step's observation is clamped before it contributes, so one 1-character /
+  1000-token outlier cannot drag the whole model factor.
+- Streaming chunks now write `raw × factor` into the rate samples; the raw estimate is
+  still what feeds the per-step ratio. An unknown model reports factor 1, so the first
+  step of a session behaves exactly as before.
+- The step-end usage correction now compares against the effective sum, not the raw one.
+- `/live-tps/v1/stats` gains a read-only `calibration` block (at most 8 rows) for diagnosis.
+- Replay after the change: all 199 steps 0.511 → 0.963, last 20 steps 0.656 → 1.045,
+  eco-only 187 steps 0.512 → 0.956, all inside 1.0 ± 0.1.
+- `MAX_REPORTED_TPS` stays at 700. With the corrected scale a fast session can now reach
+  it, so the clamp may start clipping; raising it is a separate change.
+
 ## 0.2.9
 
 The embedded usage engine is mounted by route probing alone.

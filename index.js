@@ -105,6 +105,19 @@ const HOLD_MS = 1500;
 const IDLE_TTL_MS = 180000;
 const CHARS_PER_TOKEN = 4;
 const CJK_TOKENS_PER_CHAR = 1;
+// 字符启发式数不到不上屏的推理 token（实测 est/exact 只有 ~0.5），只能靠提供方
+// 在 assistant/message 上报的 usage.outputTokens 反推「每模型」的换算系数。
+// 侧栏显示的是「窗口内 token 之和 / 时间」，是 token 加权量，所以系数必须按 token
+// 加权估计：逐比率的算术均值在 raw 方差大时会被小 raw 的步主导（本语料 eco 的逐
+// 比率均值 2.495，而 Σactual/Σraw 只有 1.969），会把显示系统性抬高约 25%。
+// 因此每个模型行维护衰减累加的 sumRaw / sumActual，factor = sumActual / sumRaw。
+// 表是进程级的（键 = provider|model），同一模型的所有会话共享同一系数。
+const CALIBRATION_MIN_FACTOR = 0.25;
+const CALIBRATION_MAX_FACTOR = 4;
+// 衰减 0.9：等效记忆约 10 步，既跟得上「某段输出可见文本变多/变少」，又不会被
+// 单独一步的隐藏推理带偏。
+const CALIBRATION_DECAY = 0.9;
+const UNKNOWN_MODEL_PART = '(unknown)';
 
 function round1(value) {
 	return Math.round(value * 10) / 10;
@@ -117,7 +130,8 @@ function makeSession(id) {
 		samples: [], // { t, tokens } 滚动窗口样本
 		turnOutput: 0,
 		sessionOutput: 0,
-		stepEstimate: 0,
+		stepEstimate: 0, // 本步未乘系数的原始估算（只用于算 observed）
+		stepEffective: 0, // 本步已写入样本的等效 token（原始估算 × 校准系数）
 		turnStartedAt: null,
 		lastChunkAt: null,
 		lastEventAt: 0,
@@ -198,6 +212,83 @@ function toolResultView(data) {
 		text: parts.join(''),
 		sources: Array.isArray(sources) ? sources : null,
 	};
+}
+
+/** 系数钳位：越界的 observed 只会来自坏样本或极端步，按边界取值而不是丢弃。 */
+function clampFactor(value) {
+	if (!Number.isFinite(value)) return 1;
+	if (value < CALIBRATION_MIN_FACTOR) return CALIBRATION_MIN_FACTOR;
+	if (value > CALIBRATION_MAX_FACTOR) return CALIBRATION_MAX_FACTOR;
+	return value;
+}
+
+/**
+ * 按模型（provider|model）的 token 换算系数表（进程级，跨会话共享）。
+ *
+ * 流式路径只能看到文本 delta：提供方藏起来、根本不上屏的推理 token 永远数不到，
+ * 实测 est/exact 只有 ~0.5。assistant/message 上的 usage.outputTokens 才是真实
+ * 值，每步末用它更新本表；同一模型的下一个流式 chunk 直接乘上系数，多会话共用
+ * 同一模型时立刻生效。
+ *
+ * 系数按 token 加权估计，不按逐比率平均：侧栏显示的是「窗口内 token 之和 / 时间」，
+ * 属于 token 加权量；逐比率均值在 raw 方差大时会被小 raw 的步主导——本语料 eco 的
+ * 逐比率均值是 2.495，而 Σactual/Σraw 只有 1.969，会让显示系统性偏高。所以每行
+ * 维护衰减累加的 sumRaw/sumActual，factor = clamp(sumActual / sumRaw, 0.25, 4)。
+ * 正常步的 observed*raw 恰好等于 actual，等价于 token 加权的 Σactual/Σraw；只有
+ * 越界的极端步被 [0.25, 4] 截断——一步 raw 很小却报很大 usage 时只按 4*raw 计入，
+ * 不允许单步把整张表带偏（步末的 diff 校正仍会让会话总量等于 exact）。
+ *
+ * 衰减 0.9 让系数跟得上近期可见文本覆盖率的变化（等效记忆约 10 步）；衰减 1.0
+ * 是纯累计。模型未知（session.model 还是 null）时系数固定取 1，不改变原有估算；
+ * 表里 (unknown) 那一行只用于观察，不会被流式路径取用。
+ */
+class TpsCalibration {
+	constructor(decay = CALIBRATION_DECAY) {
+		this.decay = Number.isFinite(decay) && decay > 0 && decay <= 1 ? decay : CALIBRATION_DECAY;
+		this.rows = new Map(); // provider|model -> { sumRaw, sumActual }
+	}
+
+	/** 表键：provider|model；缺失的一段用 (unknown) 占位。 */
+	static key(provider, model) {
+		const providerPart = typeof provider === 'string' && provider !== '' ? provider : UNKNOWN_MODEL_PART;
+		const modelPart = typeof model === 'string' && model !== '' ? model : UNKNOWN_MODEL_PART;
+		return `${providerPart}|${modelPart}`;
+	}
+
+	/** 当前系数；没有样本、或模型未知时返回 1（保持原有估算不变）。 */
+	factor(provider, model) {
+		if (typeof model !== 'string' || model === '') return 1;
+		const row = this.rows.get(TpsCalibration.key(provider, model));
+		if (row === undefined || !(row.sumRaw > 0)) return 1;
+		return clampFactor(row.sumActual / row.sumRaw);
+	}
+
+	/**
+	 * 一步流式结束：raw 是本步未乘系数的原始估算，actual 是 usage.outputTokens。
+	 * 返回更新后的新系数；raw/actual 不为正（本步没有可见文本、usage 缺失）或不是
+	 * 数字时不更新。
+	 */
+	observe(raw, actual, provider, model) {
+		if (typeof raw !== 'number' || typeof actual !== 'number' || !(raw > 0) || !(actual > 0)) return null;
+		const key = TpsCalibration.key(provider, model);
+		// 单步先钳位（坏样本最多按边界计入），再按 raw 加权累加。
+		const observed = clampFactor(actual / raw);
+		const row = this.rows.get(key) ?? { sumRaw: 0, sumActual: 0 };
+		row.sumRaw = this.decay * row.sumRaw + raw;
+		row.sumActual = this.decay * row.sumActual + observed * raw;
+		this.rows.set(key, row);
+		return clampFactor(row.sumActual / row.sumRaw);
+	}
+
+	/** 诊断快照：系数降序，最多 limit 行（只跟着 snapshot 暴露，供排查用）。 */
+	entries(limit = 8) {
+		const rows = [];
+		for (const [key, row] of this.rows) {
+			if (!(row.sumRaw > 0)) continue;
+			rows.push({ key, factor: Math.round(clampFactor(row.sumActual / row.sumRaw) * 1000) / 1000 });
+		}
+		return rows.sort((a, b) => b.factor - a.factor || (a.key < b.key ? -1 : 1)).slice(0, limit);
+	}
 }
 
 /**
@@ -336,6 +427,7 @@ class LiveTps {
 		this.ctx = ctx;
 		this.sessions = new Map();
 		this.models = new Map(); // model -> { model, provider, outputTokens, peakTps } 进程级聚合
+		this.calibration = new TpsCalibration(); // provider|model -> token 换算系数 进程级
 		this.evictedOutput = 0; // 被清理会话的累计输出，并入全局总量
 		this.globalPeakTps = 0; // 本次宿主启动以来「各会话速度之和」的峰值
 		this.liveFramesSeen = false; // 见到 agent/assistant-stream 帧后停用旧 chunk 通道防双计
@@ -410,6 +502,7 @@ class LiveTps {
 			case 'step/start':
 				session.status = 'running';
 				session.stepEstimate = 0;
+				session.stepEffective = 0;
 				break;
 			case 'assistant/chunk': {
 				// 新版宿主把逐 delta 流挪进 `agent/assistant-stream` 帧通道；
@@ -420,9 +513,12 @@ class LiveTps {
 				let text = '';
 				if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') text = chunk.text ?? '';
 				else if (chunk.type === 'tool-call-delta') text = chunk.argumentsDelta ?? '';
-				const tokens = this.estimate(text);
-				if (tokens > 0) {
-					session.stepEstimate += tokens;
+				const raw = this.estimate(text);
+				if (raw > 0) {
+					// 样本里写「等效 token」：原始估算 × 该模型学到的系数，比值另记。
+					const tokens = raw * this.calibration.factor(session.provider, session.model);
+					session.stepEstimate += raw;
+					session.stepEffective += tokens;
 					this.addTokens(session, tokens, event.time);
 					session.status = 'streaming';
 				}
@@ -439,10 +535,12 @@ class LiveTps {
 					this.addModelTokens(stepModel, stepProvider, session.untaggedTokens);
 					session.untaggedTokens = 0;
 				}
-				// 提供方 usage 到达：把本步估算校正为精确输出 token 数（聚合表同步校正）。
+				// 提供方 usage 到达：先学该模型的换算系数，再把本步已写入的等效 token
+				// 校正为精确输出 token 数（聚合表同步校正）。
 				const actual = finiteNumber(event.data?.usage?.outputTokens);
 				if (actual !== null) {
-					const diff = actual - session.stepEstimate;
+					this.calibration.observe(session.stepEstimate, actual, stepProvider, stepModel);
+					const diff = actual - session.stepEffective;
 					if (diff !== 0) {
 						if (diff > 0) {
 							session.turnOutput += diff;
@@ -461,6 +559,7 @@ class LiveTps {
 				if (stepModel !== null) session.model = stepModel;
 				if (stepProvider !== null) session.provider = stepProvider;
 				session.stepEstimate = 0;
+				session.stepEffective = 0;
 				if (session.status === 'streaming') session.status = 'running';
 				break;
 			}
@@ -489,6 +588,7 @@ class LiveTps {
 				break;
 			case 'step/end':
 				session.stepEstimate = 0;
+				session.stepEffective = 0;
 				this.markStreamEnded(session, event.time);
 				break;
 			case 'turn/end':
@@ -545,10 +645,13 @@ class LiveTps {
 					if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') text = chunk.text ?? '';
 					else if (chunk.type === 'tool-call-delta') text = chunk.argumentsDelta ?? '';
 					if (text !== '') this.deltaCount += 1;
-					const tokens = this.estimate(text);
-					if (tokens > 0) {
-						this.tokenCount += tokens;
-						session.stepEstimate += tokens;
+					const raw = this.estimate(text);
+					if (raw > 0) {
+						this.tokenCount += raw;
+						// 主通道：按模型系数放大后写入样本，原始估算另记供步末对拍。
+						const tokens = raw * this.calibration.factor(session.provider, session.model);
+						session.stepEstimate += raw;
+						session.stepEffective += tokens;
 						this.addTokens(session, tokens, Number.isFinite(frame.time) ? frame.time : Date.now());
 						session.status = 'streaming';
 					}
@@ -684,6 +787,7 @@ class LiveTps {
 			},
 			sessions: rows.slice(0, 20),
 			models,
+			calibration: this.calibration.entries(),
 			search: this.searchMeter.summary(),
 		};
 	}
@@ -792,4 +896,4 @@ export function apply(ctx) {
 	new LiveTps(ctx).start();
 }
 
-export { SearchMeter, LiveTps };
+export { SearchMeter, TpsCalibration, LiveTps };
