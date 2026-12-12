@@ -7,7 +7,8 @@
 // 3. 回归：raw 极小、单步 observed 会撞 4 的样本不得显著抬高系数（仍 ≈2.0±0.05）；
 // 4. 模型未知时系数恒为 1，(unknown) 行不被流式路径取用；
 // 5. 同一模型跨会话立刻继承（按模型而不是按会话的关键断言）；
-// 6. LiveTps 真实流式路径：样本按系数放大、步末校正到 exact。
+// 6. LiveTps 真实流式路径：样本按系数放大、步末校正到 exact；
+// 7. 上报上限已抬到 1500：超限窗口正好削到 1500，1499.x 不被削。
 
 import { LiveTps, TpsCalibration } from '../index.js';
 
@@ -173,6 +174,26 @@ close('未知模型时 stepEffective 仍是 raw', sessionE.stepEffective, 10);
 // 诊断快照：键是 provider|model，系数就是学到的值
 const entries = live.calibration.entries();
 check('诊断快照按键给出系数', entries.some((row) => row.key === `${PROVIDER}|${MODEL}` && row.factor === 2), JSON.stringify(entries));
+
+// ---- 6. 上报上限：1500 ---------------------------------------------------------
+
+const capLive = new LiveTps({ logger: { warn() {}, info() {} } });
+capLive.accept({ id: 'cap' }, { type: 'step/start', time: now });
+const capSession = capLive.sessions.get('cap');
+
+/** 直接构造一段窗口样本，按 computeRate 的公式算出速度（不经过 Date.now）。 */
+function rateWith(tokens, spanMs) {
+	capSession.samples = [{ t: now - spanMs, tokens }];
+	return capLive.computeRate(capSession, now);
+}
+
+// 5 秒 20000 估算 token = 4000 tok/s，必须正好被削到 1500
+check('远超上限的窗口正好削到 1500', rateWith(20000, 5000) === 1500);
+check('分母取下限 2s 时同样削到 1500', rateWith(4000, 2000) === 1500); // 2000 tok/s
+close('1499 不被削', rateWith(7495, 5000), 1499, 1e-9);
+close('1499.9 不被削', rateWith(7499.5, 5000), 1499.9, 1e-9);
+check('正好 1500 不被削', rateWith(7500, 5000) === 1500);
+check('1500.5 被削到 1500', rateWith(7502.5, 5000) === 1500);
 
 // ---- 汇总 ----------------------------------------------------------------------
 

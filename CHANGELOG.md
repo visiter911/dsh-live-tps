@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1
+
+The reported-rate ceiling is raised to 1500 tok/s.
+
+- `MAX_REPORTED_TPS` 700 → 1500. The ceiling only exists to catch burst flushes (dozens of
+  chunks arriving within tens of milliseconds); with 0.3.0's per-model calibration the
+  factor sits around 1.4–1.7, so a fast session could reach the old 700 and be flattened
+  to it. 1500 is still far above real throughput for current models, so anything that
+  reaches it is genuinely an anomaly.
+- Window parameters are unchanged (`WINDOW_MS` 5000, `MIN_DIVISOR_MS` 2000,
+  `STALL_MS` 2500, `HOLD_MS` 1500).
+- New assertions pin the boundary: 20000 tokens over 5 s clamps to exactly 1500, 1499 and
+  1499.9 pass through untouched, and 1500.5 clamps.
+
 ## 0.3.0
 
 Live tok/s is calibrated per model from provider usage instead of trusting the character
@@ -19,8 +33,7 @@ heuristic alone.
 - `/live-tps/v1/stats` gains a read-only `calibration` block (at most 8 rows) for diagnosis.
 - Replay after the change: all 199 steps 0.511 → 0.963, last 20 steps 0.656 → 1.045,
   eco-only 187 steps 0.512 → 0.956, all inside 1.0 ± 0.1.
-- `MAX_REPORTED_TPS` stays at 700. With the corrected scale a fast session can now reach
-  it, so the clamp may start clipping; raising it is a separate change.
+- `MAX_REPORTED_TPS` stays at 700 in this release (raised to 1500 in 0.3.1).
 
 ## 0.2.9
 
