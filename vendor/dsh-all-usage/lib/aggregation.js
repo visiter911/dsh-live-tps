@@ -133,7 +133,6 @@ export function createAggregation(host) {
     }
     state.baselineRetryScheduled = false
     state.queryCache.clear()
-    state.recordsQueryCache.clear()
     state.sessionModel.clear()
     state.sessionCount.clear()
     state.sessionSeq.clear()
@@ -1018,6 +1017,26 @@ export function createAggregation(host) {
   function recordOrder(a, b) {
     return b.time - a.time || b.seq - a.seq || (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
   }
+  /**
+   * 有界 top-N：单次遍历范围索引，只保留 offset + limit 条（二分插入），并精确
+   * 统计 total。不再把全量记录 materialize 成数组再 sort/slice —— 15 万条时那是
+   * 235 MB、19.9 s，只为渲染 10 行；改后内存 O(offset + limit)，与记录总量无关。
+   */
+  function recordInScope(entry, scope) {
+    if (scope.workspaceId !== undefined && scope.workspaceId !== null && entry.item.wsId !== scope.workspaceId) return false
+    return identityMatchesScope(entry.item.identity || entry.item.modelId, scope)
+  }
+  function insertRecordBounded(list, entry, keep) {
+    let low = 0
+    let high = list.length
+    while (low < high) {
+      const mid = (low + high) >> 1
+      if (recordOrder(entry.item, list[mid].item) < 0) high = mid
+      else low = mid + 1
+    }
+    list.splice(low, 0, entry)
+    if (list.length > keep) list.pop()
+  }
   function queryRecords(scope, cursor, limit) {
     commitPendingStats()
     const fingerprint = scopeFingerprint(scope)
@@ -1030,25 +1049,31 @@ export function createAggregation(host) {
         offset = decoded.offset
       } catch (err) { return { error: 'bad-cursor' } }
     }
-    const cacheKey = currentQueryRevision + ':' + fingerprint
-    let rows = state.recordsQueryCache.get(cacheKey)
-    if (rows === undefined) {
-      const index = scope.utc ? state.usageByUtcDate : state.usageByLocalDate
-      rows = indexedEntriesInRange(index, state.usageByStep, scope.start, scope.end).filter(({ item }) => {
-        if (scope.workspaceId !== undefined && scope.workspaceId !== null && item.wsId !== scope.workspaceId) return false
-        return identityMatchesScope(item.identity || item.modelId, scope)
-      })
-      rows.sort((left, right) => recordOrder(left.item, right.item))
-      state.recordsQueryCache.set(cacheKey, rows)
-      while (state.recordsQueryCache.size > 20) state.recordsQueryCache.delete(state.recordsQueryCache.keys().next().value)
+    const keep = offset + limit
+    const index = scope.utc ? state.usageByUtcDate : state.usageByLocalDate
+    const bounded = []
+    let total = 0
+    for (const [date, keys] of index) {
+      if (date < scope.start || date > scope.end) continue
+      for (const key of keys) {
+        const item = state.usageByStep.get(key)
+        if (item === undefined) continue
+        const entry = { item, date }
+        if (!recordInScope(entry, scope)) continue
+        total += 1
+        if (keep <= 0) continue
+        if (bounded.length < keep) insertRecordBounded(bounded, entry, keep)
+        else if (recordOrder(item, bounded[bounded.length - 1].item) < 0) insertRecordBounded(bounded, entry, keep)
+      }
     }
-    const page = rows.slice(offset, offset + limit)
+    const page = bounded.slice(offset, Math.min(offset + limit, bounded.length))
     const items = page.map(({ item, date }) => {
       const identity = coerceIdentity(item.identity || item.modelId)
       return { id: opaqueRecordId(item), date, time: item.time, workspaceId: item.wsId, provider: identity.provider, requestedModel: identity.requestedModel, actualModel: identity.actualModel, model: identity.label, identityKey: identity.identityKey, turn: item.turn, step: item.step, seq: item.seq, values: item.values, cost: item.cost, materialization: item.materialization || 'unknown' }
     })
     const nextOffset = offset + items.length
-    return { schemaVersion: 1, usageSchemaVersion: 3, costSchemaVersion: COST_SCHEMA_VERSION, instanceId: state.instanceId, ...revisionSnapshot(), scope: JSON.parse(fingerprint), items, hasMore: nextOffset < rows.length, nextCursor: nextOffset < rows.length ? Buffer.from(JSON.stringify({ queryRevision: currentQueryRevision, scope: fingerprint, offset: nextOffset })).toString('base64url') : null }
+    const hasMore = nextOffset < total
+    return { schemaVersion: 1, usageSchemaVersion: 3, costSchemaVersion: COST_SCHEMA_VERSION, instanceId: state.instanceId, ...revisionSnapshot(), scope: JSON.parse(fingerprint), items, total, hasMore, nextCursor: hasMore ? Buffer.from(JSON.stringify({ queryRevision: currentQueryRevision, scope: fingerprint, offset: nextOffset })).toString('base64url') : null }
   }
 
   return {

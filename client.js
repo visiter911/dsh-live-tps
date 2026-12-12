@@ -88,6 +88,9 @@ window.__ModuleLoader__.load({
 				breakdownLabel: '用量分布',
 				workspacesCount: (n) => `${n} 个工作区`,
 				recentCount: (n) => `最新 ${n} 条`,
+				shownOf: (shown, total) => `已显示 ${shown} / 共 ${total} 条`,
+				loadMore: '加载更多',
+				allLoaded: '已全部加载',
 				modelsCount: (n) => `${n} 个模型`,
 				perCall: '次',
 				shortOut: '输出',
@@ -155,6 +158,9 @@ window.__ModuleLoader__.load({
 				breakdownLabel: 'Breakdown',
 				workspacesCount: (n) => `${n} workspaces`,
 				recentCount: (n) => `latest ${n}`,
+				shownOf: (shown, total) => `shown ${shown} of ${total}`,
+				loadMore: 'Load more',
+				allLoaded: 'All loaded',
 				modelsCount: (n) => `${n} models`,
 				perCall: 'call',
 				shortOut: 'out',
@@ -309,6 +315,10 @@ window.__ModuleLoader__.load({
 			'.lu-rec-out{text-align:right;font-size:10.5px;color:var(--dsw-alias-label-secondary,#a0a0a0);font-variant-numeric:tabular-nums}',
 			'.lu-rec-cost{text-align:right;font-size:10.5px;font-weight:600;font-variant-numeric:tabular-nums}',
 			'.lu-rec-cost.muted{font-weight:400;color:var(--dsw-alias-label-tertiary,#8a8a8a)}',
+			'.lu-more{display:block;margin:10px auto 2px;padding:5px 14px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary,#a0a0a0);font-size:11px;cursor:pointer}',
+			'.lu-more:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary,#4d9fff);color:var(--dsw-alias-brand-primary,#4d9fff)}',
+			'.lu-more:disabled{opacity:.6;cursor:default}',
+			'.lu-more-note{text-align:center;padding:10px 0 2px;font-size:10px;color:var(--dsw-alias-label-tertiary,#8a8a8a)}',
 			'.lu-foot{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:20px;padding-top:10px;border-top:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.18));font-size:9.5px;color:var(--dsw-alias-label-tertiary,#8a8a8a)}',
 			'.lu-linkbtn{border:0;background:transparent;color:var(--dsw-alias-brand-primary,#4d9fff);font:inherit;font-size:10px;padding:0;cursor:pointer}',
 			'.lu-error{margin-top:14px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#ef4444) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#ef4444) 8%,transparent);border-radius:8px;font-size:11px;color:var(--dsw-alias-state-error-primary,#ef4444);display:flex;align-items:center;justify-content:space-between;gap:10px}',
@@ -551,6 +561,9 @@ window.__ModuleLoader__.load({
 			const [range, setRange] = useState('today');
 			const [data, setData] = useState(null);
 			const [records, setRecords] = useState(null);
+		const [recordExtra, setRecordExtra] = useState([]);
+		const [recordCursor, setRecordCursor] = useState(null);
+		const [recordMoreBusy, setRecordMoreBusy] = useState(false);
 			const [status, setStatus] = useState(null);
 			const [searchUsage, setSearchUsage] = useState(null);
 			const [workspaces, setWorkspaces] = useState(null);
@@ -575,6 +588,8 @@ window.__ModuleLoader__.load({
 				const scope = scopeFor(range);
 				setData(null);
 				setRecords(null);
+				setRecordExtra([]);
+				setRecordCursor(null);
 				setSearchUsage(null);
 				setError('');
 				const load = async (first) => {
@@ -593,6 +608,8 @@ window.__ModuleLoader__.load({
 						if (stop) return;
 						setData(previous === null ? query : { ...query, rollingHourly: mergeRolling24(previous.hourly, query.hourly) });
 						setRecords(recordPage);
+						setRecordExtra([]);
+						setRecordCursor((recordPage && recordPage.nextCursor) || null);
 						setStatus(statusPage);
 						setSearchUsage(searchPage);
 						setError('');
@@ -731,14 +748,30 @@ window.__ModuleLoader__.load({
 					);
 				});
 
-			const recordItems = records?.items ?? [];
+			const recordItems = records === null ? [] : [...(records.items ?? []), ...recordExtra];
+			const recordTotal = records?.total ?? recordItems.length;
+			const loadMoreRecords = async () => {
+				if (recordCursor === null || recordMoreBusy) return;
+				setRecordMoreBusy(true);
+				try {
+					const scope = scopeFor(range);
+					const page = await fetchJson(`${USAGE}/records?start=${scope.start}&end=${scope.end}&limit=50&cursor=${encodeURIComponent(recordCursor)}`);
+					setRecordExtra((prev) => [...prev, ...(page.items ?? [])]);
+					setRecordCursor(page.nextCursor ?? null);
+					setRecords((prev) => (prev === null ? prev : { ...prev, total: page.total ?? prev.total, hasMore: page.hasMore === true }));
+				} catch (err) {
+					setError(String((err && err.message) || err));
+				} finally {
+					setRecordMoreBusy(false);
+				}
+			};
 			let recordsBody;
 			if (records === null) {
 				recordsBody = h('div', { className: 'lu-empty' }, L.recordsUnavailable);
 			} else if (recordItems.length === 0) {
 				recordsBody = h('div', { className: 'lu-empty' }, L.noRecords);
 			} else {
-				recordsBody = recordItems.slice(0, 10).map((item) => {
+				recordsBody = recordItems.map((item) => {
 					const priced = item.cost?.status === 'priced';
 					const when = range === 'today'
 						? fmtTime(item.time)
@@ -920,9 +953,19 @@ window.__ModuleLoader__.load({
 				const recordsSection = h('div', { className: 'lu-section' },
 					h(SectionHead, {
 						title: L.recentLabel,
-						sub: recordItems.length > 0 ? L.recentCount(Math.min(recordItems.length, 10)) : '',
+						sub: recordItems.length > 0 ? L.shownOf(recordItems.length, recordTotal) : '',
 					}),
 					h('div', { className: 'lu-records' }, recordsBody),
+					records !== null && records.hasMore
+						? h('button', {
+							type: 'button',
+							className: 'lu-more',
+							disabled: recordMoreBusy,
+							onClick: () => { void loadMoreRecords(); },
+						}, recordMoreBusy ? L.loadingShort : L.loadMore)
+						: records !== null && recordItems.length > 0
+							? h('div', { className: 'lu-more-note' }, L.allLoaded)
+							: null,
 				);
 
 				body = h(React.Fragment, null,

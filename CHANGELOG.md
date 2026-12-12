@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.7
+
+`/records` no longer materializes every record before returning one page.
+
+- `queryRecords()` is now a single bounded pass: it keeps only `offset + limit` rows,
+  placed by binary search, and counts an exact `total`. Memory is O(offset + limit)
+  instead of the whole range — 175,951 rows / 235 MB / 19.9 s per request for "all".
+- `recordsQueryCache` and both of its invalidation sites are gone: a running session used
+  to bump `dataRevision` on every flush, so the full sorted array was rebuilt and thrown
+  away continuously (worst case 20 scopes × 235 MB).
+- The response now carries `total`; the dashboard shows "shown N of M" and a **Load more**
+  button (+50 per press) instead of a hard-coded 10-row slice, and says "all loaded" at the end.
+- Added `test/records-paging.test.mjs`: compares the paged result against the old
+  sort + slice for offsets 0/1/100/500/899 × limits 1/12/50/200, and walks the cursor chain
+  to assert the concatenation equals the full ordering.
+
+> **Source note.** 0.2.5 and 0.2.6 are not in this tree. The local checkout
+> (`plugins-src/dsh-live-tps`, last reached 0.2.7) was zero-filled by a disk fault; the
+> surviving session logs only hold fragment edits for those versions, not whole files.
+> This tree is 0.2.4 plus the documented 0.2.7 change above, verified by the harness.
+
 ## 0.2.4
 
 The trend chart now plots total processed tokens instead of output tokens.

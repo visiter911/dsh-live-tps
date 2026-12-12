@@ -105,7 +105,6 @@ function apply(ctx) {
     },
     ledgerRecords: new Map(),
     queryCache: new Map(),
-    recordsQueryCache: new Map(),
     snapshotCache: null,
     ledgerRevision: Date.now(),
     ledgerUnit: null,
@@ -162,14 +161,11 @@ function apply(ctx) {
   }
   function markStatsChanged(kind = 'data') {
     const kinds = Array.isArray(kind) ? kind : [kind]
-    let recordsChanged = false
     for (const value of kinds) {
       if (value !== 'data' && value !== 'metadata' && value !== 'scan' && value !== 'pricing') continue
       state.statsDirtyKinds.add(value)
-      if (value === 'data' || value === 'pricing') recordsChanged = true
     }
     state.snapshotCache = null
-    if (recordsChanged) state.recordsQueryCache.clear()
     if (state.disposed || state.statsDirtyScheduled) return
     state.statsDirtyScheduled = true
     if (typeof queueMicrotask === 'function') queueMicrotask(commitPendingStats)
