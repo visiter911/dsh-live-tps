@@ -1,6 +1,6 @@
 {
   "name": "dsh-live-tps",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "type": "module",
   "description": "DeepSeek Harness sidebar plugin: live tok/s with per-session detail, plus a full usage dashboard (today/7d/30d/all, cost, tokens, cache hit rate, per-model, per-workspace, DeepSeek search billing).",
   "license": "MIT",
@@ -18,7 +18,7 @@
     "sidebar"
   ],
   "engines": {
-    "dsh": ">=0.2.0-rc.1 <0.3.0-0",
+    "dsh": ">=0.2.0-rc.1 <0.4.0-0",
     "node": ">=22"
   },
   "main": "index.js",

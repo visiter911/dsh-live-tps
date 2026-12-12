@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.8
+
+Accepts DSH 0.3.x.
+
+- `engines.dsh` widened from `>=0.2.0-rc.1 <0.3.0-0` to `>=0.2.0-rc.1 <0.4.0-0`.
+  DSH enforces this range both at install and at profile startup, so the old upper
+  bound refused 0.3.0-rc.1 outright and demanded a per-version waiver.
+- Verified against the published 0.3.0-rc.1 client contract: `window.__ModuleLoader__.load`
+  and the `sidebar.footer.action` list slot are unchanged, and `session/event` plus
+  `agent/assistant-stream` are still the documented host channels.
+- Client plugins run on React 19 in 0.3; this client uses `React.createElement`, hooks and
+  an optional `react-dom` portal, all of which remain available.
+
 ## 0.2.7
 
 `/records` no longer materializes every record before returning one page.
