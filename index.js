@@ -23,7 +23,9 @@ const API_PATH = '/live-tps/v1';
 const USAGE_PACKAGE = 'dsh-all-usage';
 const USAGE_ENTRY = 'lib/plugin.js';
 const USAGE_ROUTE = '/api/all-usage';
-const USAGE_PROBE_ATTEMPTS = 20;
+// 等外部 all-usage 注册真实路由：外部插件启用时很快注册，停用的永远不会出现。
+// 取值与旧版「loader 探测 + 路由探测」两段之和相当（40 × 50 ms ≈ 2 s）。
+const USAGE_PROBE_ATTEMPTS = 40;
 const USAGE_PROBE_DELAY_MS = 50;
 // 主机端引擎已 vendored 进本包；外部 dsh-all-usage 可以整个卸载。
 const VENDORED_USAGE_ROOT = fileURLToPath(new URL('./vendor/dsh-all-usage', import.meta.url));
@@ -714,21 +716,6 @@ class LiveTps {
 		sendJson(res, 200, req.method === 'HEAD' ? null : this.snapshot());
 	}
 
-	/** 外部 dsh-all-usage 条目的启用状态；loader 不可用时返回 null。 */
-	usageEntryEnabled() {
-		const loader = this.ctx.loader;
-		if (loader === undefined || loader === null || typeof loader.entries !== 'function') return null;
-		try {
-			for (const entry of loader.entries()) {
-				if (entry?.options?.name !== USAGE_PACKAGE) continue;
-				if (entry.disabled !== true) return true;
-			}
-			return false;
-		} catch {
-			return null;
-		}
-	}
-
 	/** 外部引擎是否已经把 /api/all-usage 路由注册上（重复注册会直接抛错）。 */
 	hasUsageRoute() {
 		try {
@@ -761,25 +748,19 @@ class LiveTps {
 		const plugin = typeof mod?.default?.apply === 'function' ? mod.default : mod;
 		if (typeof plugin?.apply !== 'function') return;
 
-		let external = null;
-		for (let attempt = 0; attempt < USAGE_PROBE_ATTEMPTS && external === null; attempt += 1) {
-			external = this.usageEntryEnabled();
-			if (external === null) {
-				await new Promise((resolve) => setTimeout(resolve, USAGE_PROBE_DELAY_MS));
-			}
-		}
-		if (external === true || this.hasUsageRoute()) return;
-		// 停用的插件在 Cordis 里仍会有 fiber，registry.has() 不能用来判断它是否在跑；
-		// loader 不可用时改为等真实路由出现（外部插件注册很快，停用的永远不会出现）。
-		if (external === null) {
-			for (let attempt = 0; attempt < USAGE_PROBE_ATTEMPTS; attempt += 1) {
-				if (this.hasUsageRoute()) return;
-				await new Promise((resolve) => setTimeout(resolve, USAGE_PROBE_DELAY_MS));
-			}
+		// 只看真实路由：停用的插件在 Cordis 里仍有 fiber，registry.has() 会误判；loader.entries()
+		// 在 0.3.x 起也不保证存在。外部插件启用时路由很快出现，停用的永远不会出现，等路由即可。
+		for (let attempt = 0; attempt < USAGE_PROBE_ATTEMPTS; attempt += 1) {
+			if (this.hasUsageRoute()) return;
+			await new Promise((resolve) => setTimeout(resolve, USAGE_PROBE_DELAY_MS));
 		}
 
-		this.ctx.plugin(plugin);
-		this.ctx.logger.info('live-tps: mounted embedded dsh-all-usage engine');
+		try {
+			this.ctx.plugin(plugin);
+			this.ctx.logger.info('live-tps: mounted embedded dsh-all-usage engine');
+		} catch (error) {
+			this.ctx.logger.warn(error instanceof Error ? error : new Error(String(error)));
+		}
 	}
 
 	start() {

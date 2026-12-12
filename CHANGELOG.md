@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.9
+
+The embedded usage engine is mounted by route probing alone.
+
+- `mountUsageEngine()` no longer reads `ctx.loader.entries()`. That API is not part of the
+  0.3.x surface, and it reported disabled rows as present, so a stopped external
+  `dsh-all-usage` could keep the embedded engine from mounting at all.
+- The plugin now waits for the real `/api/all-usage` route (40 × 50 ms) and mounts only if it
+  never appears. The window matches the old two-stage budget, so startup timing is unchanged.
+- A failed mount is logged instead of thrown, so a conflict with an external engine can no
+  longer take down the plugin.
+
 ## 0.2.8
 
 Accepts DSH 0.3.x.
