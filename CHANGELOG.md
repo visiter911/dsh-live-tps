@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.2
+
+The live path no longer re-reads the whole session for every event.
+
+- Root cause: the `session/event` handler admitted only five event types, so the seq
+  watermark (`state.sessionSeq`) never advanced for the other ~88% of events. Every
+  admitted event then looked like a gap (`seq > last + 1`), and each one ran
+  `syncLiveSession`: a full `sessionQuery.readSession` plus `removeSession` and a
+  complete re-fold.
+- Measured on three real logs: one full read per billable event (1,528 reads on a
+  13.4K-event session, 11.38 reads per 100 events, 24.3 s of folding); after the
+  change 0 reads per 100 events and 1 read on cold start, with 24.3 s → 72 ms.
+- `BILLED_TYPES` is now shared by the fold filter and the handler so the two can never
+  drift. Non-billed events advance the watermark through `advanceLiveCursor()` on the
+  same per-session chain, without touching the ledger, session count, or usage.
+- A true gap (dropped delivery, invalid seq) still routes into the existing recovery
+  path: the drop probe shows exactly one read and the missing usage restored.
+- `session/flush` now rebuilds the in-memory aggregate from its own event list when an
+  existing record's tail did not grow (an in-place rewrite); no `readSession` is added
+  and a normal flush keeps the cheap path.
+- Billing parity re-checked against the old logic on all three logs: daily totals,
+  usage records and turn records are identical.
+- Added `test/all-usage-live-cursor.test.mjs` (30 assertions).
+
 ## 0.3.1
 
 The reported-rate ceiling is raised to 1500 tok/s.

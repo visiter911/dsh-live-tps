@@ -13,6 +13,19 @@ const WORKSPACE_PROBE_INTERVAL_MS = 30000
 const FREEZE_CHECK_INTERVAL_MS = 30 * 60 * 1000
 const FREEZE_DUE_HOUR = 3
 
+// Events that can carry usage or turn data. foldEvents filters by this set and
+// the session/event handler admits only this set to the billed pipeline; both
+// used to spell the same five types out separately, which is how the live cursor
+// drifted out of sync with the fold. Every other event type still advances the
+// seq cursor (see advanceLiveCursor) but never touches billed aggregates.
+const BILLED_TYPES = new Set([
+  'turn/end',
+  'assistant/message',
+  'assistant/chunk',
+  'request/context',
+  'request/header',
+])
+
 export function createSessionSync(host) {
   const { ctx, state } = host
   const { sessionPersistence } = host.services
@@ -81,7 +94,7 @@ export function createSessionSync(host) {
         const s = typeof ev.seq === 'number' ? ev.seq : -1
         if (s <= fromSeq) continue
       }
-      if (ev.type === 'turn/end' || ev.type === 'assistant/message' || ev.type === 'assistant/chunk' || ev.type === 'request/context' || ev.type === 'request/header') foldEvent(wsId, ev.time, ev.type, ev.data, sid, ev.seq, materialization)
+      if (BILLED_TYPES.has(ev.type)) foldEvent(wsId, ev.time, ev.type, ev.data, sid, ev.seq, materialization)
     }
   }
   function lastSeqOf(events) {
@@ -309,6 +322,25 @@ export function createSessionSync(host) {
     }
     if (seq <= last) return
     foldLiveFallback(sid, wsId, event)
+  }
+  // Cursor-only path for event types that carry no usage/turn data. The cursor
+  // decides whether the next billed event needs a full read, so these
+  // events must advance it or the filter itself manufactures a gap. The gap
+  // check stays: a real hole (dropped delivery, stalled bus, external write) is
+  // still handed back to processLiveEvent, which owns the authoritative recovery.
+  async function advanceLiveCursor(sid, wsId, event, generation) {
+    if (state.disposed || generation !== state.aggregationGeneration) return
+    const seq = Number.isSafeInteger(event.seq) && event.seq >= 0 ? event.seq : -1
+    if (seq < 0) return
+    const last = state.sessionSeq.get(sid)
+    // No cursor yet: the session may predate this plugin start. Leave the cursor
+    // alone and let the first billed event (or the baseline) initialize it.
+    if (last === undefined || seq <= last) return
+    if (seq > last + 1) {
+      await processLiveEvent(sid, wsId, event, generation)
+      return
+    }
+    state.sessionSeq.set(sid, seq)
   }
 
   // ---------- weekly freeze ----------
@@ -838,17 +870,28 @@ export function createSessionSync(host) {
   ctx.on('session/event', (session, event) => {
     if (state.disposed) return
     if (event === undefined || event === null) return
-    const type = event.type
-    if (type !== 'turn/end' && type !== 'assistant/message' && type !== 'assistant/chunk' && type !== 'request/context' && type !== 'request/header') return
     const sid = session && session.id
     if (typeof sid !== 'string') return
-    unfreezeLedgerRecord(sid)
-    markLedgerDirty(sid)
+    const billable = BILLED_TYPES.has(event.type)
+    if (billable) {
+      unfreezeLedgerRecord(sid)
+      markLedgerDirty(sid)
+    }
     const wsId = wsForLiveSession(session, sid)
     if (wsId === undefined) return
     const generation = state.aggregationGeneration
-    state.knownSessionIds.add(sid)
-    enqueue(sid, () => processLiveEvent(sid, wsId, event, generation))
+    if (billable) {
+      state.knownSessionIds.add(sid)
+      enqueue(sid, () => processLiveEvent(sid, wsId, event, generation))
+      return
+    }
+    // A non-billed event cannot change usage or turns, but it must still move the
+    // seq cursor: the old handler returned before the cursor reached it, so nearly
+    // every later assistant/message looked like a seq gap and paid for a full
+    // readSession + aggregation rebuild. It goes through the same per-session
+    // chain as billed events, otherwise an async rebuild could observe a cursor
+    // that has already skipped an unfolded billed event.
+    enqueue(sid, () => advanceLiveCursor(sid, wsId, event, generation))
   })
   ctx.on('session/flush', async (session) => {
     if (state.disposed || session === null || typeof session !== 'object' || typeof session.id !== 'string') return
@@ -893,6 +936,22 @@ export function createSessionSync(host) {
     }
     const ledger = buildLedgerRecord(session, wsId, 'flush', undefined, previous)
     if (ledger === null) return
+    // A rewrite that keeps the log monotonic (deleted/replaced payloads, same or
+    // shorter tail) is invisible to the invalid-seq check above, and a session with
+    // a live cursor is skipped by the baseline revision fast path. The old per-event
+    // full resync used to clean that up by accident; it did removeSession + a full
+    // refold on every assistant/message. Do it here instead, from the flush's own
+    // in-memory event list: no readSession, and at most once per rewrite.
+    // Guard is deliberately narrow — only an existing persisted record whose tail
+    // did NOT grow (new lastSeq <= previous.lastSeq) can mean an in-place rewrite.
+    // A normal flush (tail grew) or a session without a persisted record keeps the
+    // cheap path, so this can never turn every flush into an O(n) rebuild.
+    if (previous !== undefined && previous !== null && Number.isSafeInteger(previous.lastSeq) && previous.lastSeq >= 0
+      && Number.isSafeInteger(ledger.lastSeq) && ledger.lastSeq <= previous.lastSeq) {
+      host.aggregation.removeSession(sid)
+      foldEvents(wsId, eventList, undefined, sid, 'live')
+      state.sessionSeq.set(sid, lastSeqOf(eventList))
+    }
     const canonical = storeLedgerRecord(ledger)
     if (canonical === ledger) void persistLedgerRecord(ledger)
     if (state.ledgerDirtyEpochs.get(sid) === dirtyEpoch) {
